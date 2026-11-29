@@ -538,14 +538,15 @@ static std::string ReadRulesNames(Display *display, Atom property) {
 }
 
 // Notifies changes of the keyboard state until the X server goes away.
-static void ListenUntilLost(XListener *listener, int xkb_base_event_code, Atom rules_property, bool reconnected, NotificationCallbackData *data) {
+static void ListenUntilLost(XListener *listener, int xkb_base_event_code, Atom rules_property, NotificationCallbackData *data) {
   Display *display = listener->display;
   unsigned int device = XkbUseCoreKbd;
   auto keymap = ReadCoreKeymap(display, &device);
   auto rules = ReadRulesNames(display, rules_property);
   XkbStateRec state = {};
   XkbGetState(display, XkbUseCoreKbd, &state);
-  if (reconnected && !listener->lost) {
+  // A client may have read the previous layout before this subscription became ready.
+  if (!listener->lost) {
     InvokeNotificationCallback(data);
   }
   short lost_events = POLLHUP | POLLERR | POLLNVAL;
@@ -640,7 +641,6 @@ void* ListenToXEvents(void *arg) {
   }
   pthread_cleanup_push(CleanupXListener, listener);
 
-  bool first_attempt = true;
   bool has_xkb = true;
   while (has_xkb) {
     if (OpenListenerDisplay(listener)) {
@@ -657,7 +657,7 @@ void* ListenToXEvents(void *arg) {
         Atom rules_property = XInternAtom(display, _XKB_RF_NAMES_PROP_ATOM, False);
         XSelectInput(display, DefaultRootWindow(display), PropertyChangeMask);
         XFlush(display);
-        ListenUntilLost(listener, xkb_base_event_code, rules_property, !first_attempt, data);
+        ListenUntilLost(listener, xkb_base_event_code, rules_property, data);
         CloseListenerDisplay(listener);
         // The X server is gone: callers read the keymap again.
         InvokeNotificationCallback(data);
@@ -667,8 +667,6 @@ void* ListenToXEvents(void *arg) {
         CloseListenerDisplay(listener);
       }
     }
-    first_attempt = false;
-
     if (has_xkb) {
       pthread_setcancelstate(PTHREAD_CANCEL_ENABLE, NULL);
       poll(NULL, 0, 1000);

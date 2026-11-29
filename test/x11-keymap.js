@@ -14,6 +14,9 @@ async function test() {
   execFileSync('xinput', ['create-master', 'extra']);
   const extra = execFileSync('xinput', ['list', '--id-only', 'extra keyboard'], { encoding: 'utf8' }).trim();
   setMap('us');
+  assert.equal(keymap.getCurrentKeyboardLayout().layout, 'us');
+  // The client's cached layout can change before the background subscription is ready.
+  setMap('fr');
 
   const changes = [];
   keymap.onDidChangeKeyboardLayout(() => {
@@ -27,17 +30,8 @@ async function test() {
     }
   }
 
-  // The listener subscribes on a background thread. Change layouts until it is listening.
-  const deadline = Date.now() + 5000;
-  let french = false;
-  while (changes.length === 0) {
-    assert.ok(Date.now() < deadline, 'Listener did not observe a keymap replacement');
-    french = !french;
-    setMap(french ? 'fr' : 'us');
-    await delay(50);
-  }
-
-  const layout = keymap.getCurrentKeyboardLayout().layout;
+  await expectChange(change => change.layout.layout === 'fr', 'No initial notification after subscribing');
+  const layout = 'fr';
   for (const [options, expected] of [[['-option', 'caps:escape'], '\x1b'], [[], '']]) {
     changes.length = 0;
     setMap(layout, ...options);

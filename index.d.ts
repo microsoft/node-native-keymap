@@ -94,6 +94,7 @@ export type IKeyboardLayoutInfo = IWindowsKeyboardLayoutInfo | ILinuxKeyboardLay
  */
 export function getCurrentKeyboardLayout(backend?: KeyboardBackend): IKeyboardLayoutInfo;
 
+/** On X11, also notifies when the initial subscription is ready so callers can refresh an earlier snapshot. */
 export function onDidChangeKeyboardLayout(callback: () => void): void;
 
 export function isISOKeyboard(): boolean | undefined;
