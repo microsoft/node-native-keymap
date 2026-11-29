@@ -73,7 +73,7 @@ On Linux the module reads the keyboard layout from the Wayland compositor when `
  * With `NATIVE_KEYMAP_BACKEND=wayland`, or without an X server, the active layout of a keymap with several layouts is unknown: `getCurrentKeyboardLayout().group` is always `0` and switching between its layouts fires no `onDidChangeKeyboardLayout` event. Changing the keymap itself does fire it.
  * When the connection to the compositor is lost, `onDidChangeKeyboardLayout` fires and the module reads the X server until it connects again; it tries every second and fires again once connected. A compositor that doesn't answer within 2 seconds while the module picks the default, for example under load at startup, stays the default in the same way.
  * When the X server goes away, for example when XWayland is restarted, `onDidChangeKeyboardLayout` fires too, and the module connects to it again every second and fires once connected. Xlib exits the process when it finds the connection lost itself: libX11 1.7 and later let the module prevent that, while with an older libX11 the module only survives when it notices first.
- * On X11, `onDidChangeKeyboardLayout` also fires when the keymap is replaced without switching groups, for example when `setxkbmap` adds or removes `caps:escape`. Read `getKeyMap()` again in the callback.
+ * On X11, `onDidChangeKeyboardLayout` observes the core keyboard's map, active group and layout metadata (`_XKB_RULES_NAMES`). For example, adding or removing `caps:escape` notifies without switching groups; reinstalling an identical map and metadata does not. Read `getKeyMap()` and `getCurrentKeyboardLayout()` again in the callback. If the server publishes the map and its metadata separately, they can produce separate notifications.
  * The layout names come from the keymap's `xkb_symbols` section, such as `pc+us+ru:2+inet(evdev)`. libxkbcommon 1.8 and older name it `(unnamed)`, and 1.9 and newer escape the name (`pc_us_ru_2_inet(evdev)`); then the layouts are looked up by their group names' descriptions in the XKB registry (`evdev.xml`), and a layout that isn't in the registry is reported as empty. `model` and `options` come from `XKB_DEFAULT_MODEL` and `XKB_DEFAULT_OPTIONS`, as the keymap doesn't carry them.
 
 ### Choosing the backend at runtime
@@ -100,7 +100,7 @@ if (backends && backends.x11 && backends.wayland) {
  * `node-gyp configure` (for debugging use `node-gyp configure -d`)
  * `node-gyp build`
  * `npm test` (for debugging change `index.js` to load the node module from the `Debug` folder and press `F5`)
- * On Linux, `npm run test:x11` tests live XKB option changes on an isolated Xvfb display (requires `xvfb-run`, `xauth` and `setxkbmap`).
+ * On Linux, `npm run test:x11` tests live XKB changes on an isolated Xvfb display (requires `xvfb-run`, `xauth`, `setxkbmap`, `xkbcomp`, `xinput` and `xprop`).
 
 ## License
 [MIT](https://github.com/Microsoft/node-native-keymap/blob/master/License.txt)
