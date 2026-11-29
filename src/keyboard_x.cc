@@ -394,39 +394,6 @@ napi_value GetCurrentKeyboardLayoutImpl(napi_env env, napi_callback_info info) {
   return result;
 }
 
-typedef struct {
-  int effective_group_index;
-  std::string layout;
-  std::string variant;
-} KbState;
-
-bool KbStatesEqual(KbState *a, KbState *b) {
-  return (
-    a->effective_group_index == b->effective_group_index
-    && a->layout == b->layout
-    && a->variant == b->variant
-  );
-}
-
-void ReadKbState(Display *display, KbState *dst) {
-  // See https://www.x.org/releases/X11R7.6/doc/libX11/specs/XKB/xkblib.html#determining_keyboard_state
-  // Get effective group index
-  XkbStateRec xkb_state = {};
-  XkbGetState(display, XkbUseCoreKbd, &xkb_state);
-  dst->effective_group_index = xkb_state.group;
-
-  XkbRF_VarDefsRec vdr;
-  char *tmp = NULL;
-  int res = XkbRF_GetNamesProp(display, &tmp, &vdr);
-  if (res) {
-    dst->layout = (vdr.layout ? vdr.layout : "");
-    dst->variant = (vdr.variant ? vdr.variant : "");
-  } else {
-    dst->layout = "";
-    dst->variant = "";
-  }
-}
-
 // The X server can go away while we listen: XWayland can be restarted, a
 // nested X server can stop. Xlib then calls the IO error handler and, since
 // libX11 1.7, the display's IO error exit handler, which by default exits the
@@ -525,7 +492,7 @@ static void CleanupXListener(void *arg) {
 }
 
 // Notifies changes of the keyboard state until the X server goes away.
-static void ListenUntilLost(XListener *listener, int xkb_base_event_code, KbState *last_state, NotificationCallbackData *data) {
+static void ListenUntilLost(XListener *listener, int xkb_base_event_code, NotificationCallbackData *data) {
   Display *display = listener->display;
   short lost_events = POLLHUP | POLLERR | POLLNVAL;
   struct pollfd pfd;
@@ -537,7 +504,6 @@ static void ListenUntilLost(XListener *listener, int xkb_base_event_code, KbStat
 #endif
 
   XkbEvent event;
-  KbState current_state;
   while (!listener->lost) {
     // Wait for an event or a second, cancellable only here.
     pfd.revents = 0;
@@ -553,15 +519,17 @@ static void ListenUntilLost(XListener *listener, int xkb_base_event_code, KbStat
 
     // XNextEvent waits when no event is queued, and has none to return once
     // the connection is lost: only call it for queued events.
+    bool changed = false;
     while (!listener->lost && XPending(display)) {
       XNextEvent(display, &event.core);
-      if (event.type == xkb_base_event_code && event.any.xkb_type == XkbStateNotify) {
-        ReadKbState(display, &current_state);
-        if (!listener->lost && !KbStatesEqual(last_state, &current_state)) {
-          *last_state = current_state;
-          InvokeNotificationCallback(data);
-        }
+      if (event.type == xkb_base_event_code &&
+          (event.any.xkb_type == XkbMapNotify || event.any.xkb_type == XkbNewKeyboardNotify ||
+           (event.any.xkb_type == XkbStateNotify && (event.state.changed & XkbGroupStateMask)))) {
+        changed = true;
       }
+    }
+    if (changed && !listener->lost) {
+      InvokeNotificationCallback(data);
     }
   }
 }
@@ -601,17 +569,15 @@ void* ListenToXEvents(void *arg) {
       int major = xkblib_major;
       int minor = xkblib_minor;
       if (XkbQueryExtension(display, &opcode, &xkb_base_event_code, &xkb_base_error_code, &major, &minor)) {
-        // See https://www.x.org/releases/X11R7.6/doc/libX11/specs/XKB/xkblib.html#xkb_event_types
-        // Listen only to the `XkbStateNotify` event
-        XkbSelectEvents(display, XkbUseCoreKbd, XkbAllEventsMask, XkbStateNotifyMask);
-
-        KbState last_state;
-        ReadKbState(display, &last_state);
+        // A keymap can be replaced without changing the active layout group.
+        XkbSelectEvents(display, XkbUseCoreKbd, XkbAllEventsMask, XkbMapNotifyMask | XkbNewKeyboardNotifyMask | XkbStateNotifyMask);
+        XkbSelectEventDetails(display, XkbUseCoreKbd, XkbStateNotify, XkbAllStateComponentsMask, XkbGroupStateMask);
+        XFlush(display);
         if (!first_attempt) {
           // Connected again, maybe to another X server with another keymap.
           InvokeNotificationCallback(data);
         }
-        ListenUntilLost(listener, xkb_base_event_code, &last_state, data);
+        ListenUntilLost(listener, xkb_base_event_code, data);
         CloseListenerDisplay(listener);
         // The X server is gone: callers read the keymap again.
         InvokeNotificationCallback(data);
