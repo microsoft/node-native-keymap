@@ -8,6 +8,7 @@
 #include "common.h"
 
 #include <X11/XKBlib.h>
+#include <X11/Xatom.h>
 #include <X11/Xlib.h>
 #include <X11/Xutil.h>
 #include <X11/extensions/XKBrules.h>
@@ -509,39 +510,6 @@ napi_value GetKeyboardLayoutsImpl(napi_env env, napi_callback_info info) {
   return result;
 }
 
-typedef struct {
-  int effective_group_index;
-  std::string layout;
-  std::string variant;
-} KbState;
-
-bool KbStatesEqual(KbState *a, KbState *b) {
-  return (
-    a->effective_group_index == b->effective_group_index
-    && a->layout == b->layout
-    && a->variant == b->variant
-  );
-}
-
-void ReadKbState(Display *display, KbState *dst) {
-  // See https://www.x.org/releases/X11R7.6/doc/libX11/specs/XKB/xkblib.html#determining_keyboard_state
-  // Get effective group index
-  XkbStateRec xkb_state = {};
-  XkbGetState(display, XkbUseCoreKbd, &xkb_state);
-  dst->effective_group_index = xkb_state.group;
-
-  XkbRF_VarDefsRec vdr;
-  char *tmp = NULL;
-  int res = XkbRF_GetNamesProp(display, &tmp, &vdr);
-  if (res) {
-    dst->layout = (vdr.layout ? vdr.layout : "");
-    dst->variant = (vdr.variant ? vdr.variant : "");
-  } else {
-    dst->layout = "";
-    dst->variant = "";
-  }
-}
-
 // The X server can go away while we listen: XWayland can be restarted, a
 // nested X server can stop. Xlib then calls the IO error handler and, since
 // libX11 1.7, the display's IO error exit handler, which by default exits the
@@ -639,9 +607,63 @@ static void CleanupXListener(void *arg) {
   delete listener;
 }
 
+// Compare the core keymap's translation data, not Xlib pointers or the event serial.
+static std::vector<unsigned long> ReadCoreKeymap(Display *display, unsigned int *device) {
+  std::vector<unsigned long> values;
+  XkbDescPtr kb = XkbGetMap(display, XkbAllClientInfoMask | XkbVirtualModsMask, XkbUseCoreKbd);
+  if (!kb) {
+    return values;
+  }
+  *device = kb->device_spec;
+  values.insert(values.end(), {kb->min_key_code, kb->max_key_code, kb->map->num_types});
+  for (int i = 0; i < kb->map->num_types; ++i) {
+    const XkbKeyTypeRec &type = kb->map->types[i];
+    values.insert(values.end(), {type.mods.mask, type.num_levels, type.map_count});
+    for (int j = 0; j < type.map_count; ++j) {
+      const XkbKTMapEntryRec &entry = type.map[j];
+      values.insert(values.end(), {static_cast<unsigned long>(entry.active), entry.mods.mask, entry.level,
+                                   type.preserve ? static_cast<unsigned long>(type.preserve[j].mask) : 0UL});
+    }
+  }
+  for (int code = kb->min_key_code; code <= kb->max_key_code; ++code) {
+    values.insert(values.end(), {kb->map->modmap[code], XkbKeyGroupInfo(kb, code), XkbKeyGroupsWidth(kb, code)});
+    for (int group = 0; group < XkbKeyNumGroups(kb, code); ++group) {
+      values.push_back(XkbKeyKeyTypeIndex(kb, code, group));
+    }
+    KeySym *symbols = XkbKeySymsPtr(kb, code);
+    values.insert(values.end(), symbols, symbols + XkbKeyNumSyms(kb, code));
+  }
+  XkbFreeKeyboard(kb, XkbAllComponentsMask, True);
+  return values;
+}
+
+static std::string ReadRulesNames(Display *display, Atom property) {
+  Atom type;
+  int format;
+  unsigned long count, remaining;
+  unsigned char *bytes = NULL;
+  std::string names;
+  if (XGetWindowProperty(display, DefaultRootWindow(display), property, 0, _XKB_RF_NAMES_PROP_MAXLEN,
+                         False, XA_STRING, &type, &format, &count, &remaining, &bytes) == Success &&
+      type == XA_STRING && format == 8 && bytes) {
+    names.assign(reinterpret_cast<const char*>(bytes), count);
+  }
+  XFree(bytes);
+  return names;
+}
+
 // Notifies changes of the keyboard state until the X server goes away.
-static void ListenUntilLost(XListener *listener, int xkb_base_event_code, KbState *last_state, NotificationCallbackData *data) {
+static void ListenUntilLost(XListener *listener, int xkb_base_event_code, Atom rules_property, NotificationCallbackData *data) {
   Display *display = listener->display;
+  unsigned int device = XkbUseCoreKbd;
+  auto keymap = ReadCoreKeymap(display, &device);
+  auto rules = ReadRulesNames(display, rules_property);
+  XkbStateRec state = {};
+  XkbGetState(display, XkbUseCoreKbd, &state);
+  // A client may have read the previous layout before this subscription became ready.
+  if (!listener->lost) {
+    InvokeNotificationCallback(data);
+  }
   short lost_events = POLLHUP | POLLERR | POLLNVAL;
   struct pollfd pfd;
   pfd.fd = ConnectionNumber(display);
@@ -652,12 +674,13 @@ static void ListenUntilLost(XListener *listener, int xkb_base_event_code, KbStat
 #endif
 
   XkbEvent event;
-  KbState current_state;
   while (!listener->lost) {
     // Wait for an event or a second, cancellable only here.
     pfd.revents = 0;
+    // Synchronous map/property reads can already have moved the next event into Xlib's queue.
+    int timeout = XEventsQueued(display, QueuedAlready) ? 0 : 1000;
     pthread_setcancelstate(PTHREAD_CANCEL_ENABLE, NULL);
-    int ready = poll(&pfd, 1, 1000);
+    int ready = poll(&pfd, 1, timeout);
     pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, NULL);
     if (ready > 0 && (pfd.revents & lost_events)) {
       // Gone: stop before Xlib reads the connection, which exits the process
@@ -668,15 +691,43 @@ static void ListenUntilLost(XListener *listener, int xkb_base_event_code, KbStat
 
     // XNextEvent waits when no event is queued, and has none to return once
     // the connection is lost: only call it for queued events.
+    bool check_map = false, check_group = false, check_rules = false;
     while (!listener->lost && XPending(display)) {
       XNextEvent(display, &event.core);
-      if (event.type == xkb_base_event_code && event.any.xkb_type == XkbStateNotify) {
-        ReadKbState(display, &current_state);
-        if (!listener->lost && !KbStatesEqual(last_state, &current_state)) {
-          *last_state = current_state;
-          InvokeNotificationCallback(data);
+      if (event.type == PropertyNotify && event.core.xproperty.atom == rules_property) {
+        check_rules = true;
+      } else if (event.type == xkb_base_event_code) {
+        if (event.any.device != device && device != XkbUseCoreKbd &&
+            !(event.any.xkb_type == XkbNewKeyboardNotify && (event.new_kbd.changed & XkbNKN_DeviceIDMask) &&
+              static_cast<unsigned int>(event.new_kbd.old_device) == device)) {
+          continue;
+        }
+        if (event.any.xkb_type == XkbNewKeyboardNotify || event.any.xkb_type == XkbMapNotify) {
+          check_map = true;
+        } else if (event.any.xkb_type == XkbStateNotify && (event.state.changed & XkbGroupStateMask)) {
+          check_group = true;
         }
       }
+    }
+    bool changed = false;
+    if (check_map && !listener->lost) {
+      auto next = ReadCoreKeymap(display, &device);
+      changed = next.empty() || next != keymap;
+      keymap.swap(next);
+    }
+    if ((check_group || check_map) && !listener->lost) {
+      unsigned char old_group = state.group;
+      if (XkbGetState(display, XkbUseCoreKbd, &state) == Success && state.group != old_group) {
+        changed = true;
+      }
+    }
+    if (check_rules && !listener->lost) {
+      auto next = ReadRulesNames(display, rules_property);
+      changed |= next != rules;
+      rules.swap(next);
+    }
+    if (changed && !listener->lost) {
+      InvokeNotificationCallback(data);
     }
   }
 }
@@ -705,7 +756,6 @@ void* ListenToXEvents(void *arg) {
   }
   pthread_cleanup_push(CleanupXListener, listener);
 
-  bool first_attempt = true;
   bool has_xkb = true;
   while (has_xkb) {
     if (OpenListenerDisplay(listener)) {
@@ -716,17 +766,13 @@ void* ListenToXEvents(void *arg) {
       int major = xkblib_major;
       int minor = xkblib_minor;
       if (XkbQueryExtension(display, &opcode, &xkb_base_event_code, &xkb_base_error_code, &major, &minor)) {
-        // See https://www.x.org/releases/X11R7.6/doc/libX11/specs/XKB/xkblib.html#xkb_event_types
-        // Listen only to the `XkbStateNotify` event
-        XkbSelectEvents(display, XkbUseCoreKbd, XkbAllEventsMask, XkbStateNotifyMask);
-
-        KbState last_state;
-        ReadKbState(display, &last_state);
-        if (!first_attempt) {
-          // Connected again, maybe to another X server with another keymap.
-          InvokeNotificationCallback(data);
-        }
-        ListenUntilLost(listener, xkb_base_event_code, &last_state, data);
+        // A keymap can be replaced without changing the active layout group.
+        XkbSelectEvents(display, XkbUseCoreKbd, XkbAllEventsMask, XkbMapNotifyMask | XkbNewKeyboardNotifyMask | XkbStateNotifyMask);
+        XkbSelectEventDetails(display, XkbUseCoreKbd, XkbStateNotify, XkbAllStateComponentsMask, XkbGroupStateMask);
+        Atom rules_property = XInternAtom(display, _XKB_RF_NAMES_PROP_ATOM, False);
+        XSelectInput(display, DefaultRootWindow(display), PropertyChangeMask);
+        XFlush(display);
+        ListenUntilLost(listener, xkb_base_event_code, rules_property, data);
         CloseListenerDisplay(listener);
         // The X server is gone: callers read the keymap again.
         InvokeNotificationCallback(data);
@@ -736,8 +782,6 @@ void* ListenToXEvents(void *arg) {
         CloseListenerDisplay(listener);
       }
     }
-    first_attempt = false;
-
     if (has_xkb) {
       pthread_setcancelstate(PTHREAD_CANCEL_ENABLE, NULL);
       poll(NULL, 0, 1000);
