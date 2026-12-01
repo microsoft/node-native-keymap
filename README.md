@@ -5,6 +5,7 @@ Returns what characters are produced by pressing keys with different modifiers o
 
 * On Debian-based Linux: `sudo apt-get install libx11-dev libxkbfile-dev`
 * On Red Hat-based Linux: `sudo yum install libx11-devel.x86_64 libxkbfile-devel.x86_64 # or .i686`
+  * `libxkbfile-devel` may be missing from the default repositories on Red Hat 8 and 9 rebuilds. On Rocky Linux 8 it is in the `PowerTools` repository and on Rocky Linux 9 in `CRB`, so enable that repository first, for example `sudo dnf config-manager --set-enabled powertools` (needs `dnf-plugins-core`; `crb` on 9). On RHEL it comes from the CodeReady Linux Builder repository.
 * On SUSE-based Linux: `sudo zypper install libX11-devel libxkbfile-devel`
 * On FreeBSD: `sudo pkg install libX11 libxkbfile`
 
