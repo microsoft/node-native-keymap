@@ -102,3 +102,23 @@ export function isISOKeyboard(): boolean | undefined;
  * On Linux, which backends can be read and which one is the default. `undefined` on Windows and macOS.
  */
 export function getKeyboardBackends(): IKeyboardBackends | undefined;
+
+/**
+ * A layout (XKB group) of a Linux keymap.
+ */
+export interface ILinuxKeyboardLayout {
+	/** The keymap as `getCurrentKeyboardLayout()` describes it, with `group` set to this layout's index. */
+	info: ILinuxKeyboardLayoutInfo;
+	/** The characters the keys produce in this layout, as `getKeyMap()` returns them. */
+	mapping: ILinuxKeyboardMapping;
+}
+
+/**
+ * On Linux, every layout of the keymap in group order, whichever is active. A Wayland client without a
+ * focused surface isn't told which layout is active, but an application that receives key events can
+ * tell it from the characters they produce. Unlike the other getters, the default backend reads a
+ * keymap with several layouts from the compositor too.
+ * @param backend Read the X server or the Wayland compositor instead of the default backend.
+ * The result is empty on Windows and macOS, and when the backend can't be read. On Linux, any other value logs a TypeError and gives an empty result.
+ */
+export function getKeyboardLayouts(backend?: KeyboardBackend): ILinuxKeyboardLayout[];

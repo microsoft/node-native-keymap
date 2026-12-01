@@ -143,6 +143,11 @@ napi_value Init(napi_env env, napi_value exports) {
     NAPI_CALL(env, napi_create_function(env, NULL, 0, GetKeyboardBackendsImpl, NULL, &get_keyboard_backends_fn));
     NAPI_CALL(env, napi_set_named_property(env, exports, "getKeyboardBackends", get_keyboard_backends_fn));
   }
+  {
+    napi_value get_keyboard_layouts_fn;
+    NAPI_CALL(env, napi_create_function(env, NULL, 0, GetKeyboardLayoutsImpl, NULL, &get_keyboard_layouts_fn));
+    NAPI_CALL(env, napi_set_named_property(env, exports, "getKeyboardLayouts", get_keyboard_layouts_fn));
+  }
 
   return exports;
 }

@@ -1025,8 +1025,9 @@ bool ReadKeymap(std::string *keymap, uint32_t *group) {
 // should use it (`*connected` then says whether there is one) or read the X
 // server instead. Unless the caller asked for the compositor (`only`), that is
 // when the default backend is X11, when the compositor went away, for example
-// in a nested session, or when only the X server knows the active layout.
-bool ReadKeymapForGetter(bool only, std::string *keymap, uint32_t *group, bool *connected) {
+// in a nested session, or when only the X server knows the active layout,
+// which a getter of every layout (`all_layouts`) doesn't need.
+bool ReadKeymapForGetter(bool only, bool all_layouts, std::string *keymap, uint32_t *group, bool *connected) {
   if (!only) {
     Backend backend = GetBackend();
     if (backend == Backend::X11) {
@@ -1038,113 +1039,89 @@ bool ReadKeymapForGetter(bool only, std::string *keymap, uint32_t *group, bool *
   if (!*connected && !only) {
     g_missed_compositor = true;
   }
-  return only || (*connected && !PreferXServer(*keymap));
+  return only || (*connected && (all_layouts || !PreferXServer(*keymap)));
 }
 
-}  // namespace
-
-namespace vscode_keyboard {
-
-napi_value GetKeyMapWayland(napi_env env, const KeycodeMapEntry *map, size_t count, bool only, bool *handled) {
-  std::string keymap_text;
-  uint32_t group = 0;
-  bool connected = false;
-  *handled = ReadKeymapForGetter(only, &keymap_text, &group, &connected);
-  if (!*handled) {
-    return NULL;
+// The layouts and variants of the keymap, such as `us,ru` and `,`.
+void GetLayoutNames(const std::string &keymap_text, std::string *layout, std::string *variant) {
+  std::string symbols = GetSectionName(keymap_text, "xkb_symbols");
+  if (!IsEscapedSymbolsName(symbols)) {
+    ParseSymbols(symbols, layout, variant);
   }
-
-  napi_value result;
-  NAPI_CALL(env, napi_create_object(env, &result));
-  if (!connected) {
-    return result;
+  if (layout->empty()) {
+    // xkbcommon names the section `(unnamed)` or escapes its name.
+    GetLayoutsFromGroupNames(keymap_text, layout, variant);
   }
+}
 
-  struct xkb_context *context = NULL;
-  struct xkb_keymap *keymap = CompileKeymap(&context, keymap_text);
-  struct xkb_state *state = keymap ? xkb_state_new(keymap) : NULL;
+// The same modifier combinations, in the same order, as the X11 backend.
+const char *const kModifierNames[] = { "value", "withShift", "withAltGr", "withShiftAltGr", "withLevel5", "withLevel3Level5" };
+const size_t kNumModifierCombinations = sizeof(kModifierNames) / sizeof(kModifierNames[0]);
+
+// The characters that keys produce in a layout: kNumModifierCombinations
+// strings, in the order of kModifierNames, for each key of `entries`, which
+// are indexes in the keycode map.
+struct LayoutValues {
+  std::vector<size_t> entries;
+  std::vector<std::string> values;
+};
+
+// Reads the characters that the keys of `map` produce in `group`, or returns
+// false when xkbcommon can't create a state.
+bool ReadLayoutValues(struct xkb_keymap *keymap, xkb_layout_index_t group, const vscode_keyboard::KeycodeMapEntry *map, size_t count, LayoutValues *layout) {
+  struct xkb_state *state = xkb_state_new(keymap);
   if (!state) {
-    if (keymap) {
-      xkb_keymap_unref(keymap);
-    }
-    if (context) {
-      xkb_context_unref(context);
-    }
-    return result;
-  }
-  if (group >= xkb_keymap_num_layouts(keymap)) {
-    group = 0;
+    return false;
   }
 
   xkb_mod_index_t shift_index = xkb_keymap_mod_get_index(keymap, XKB_MOD_NAME_SHIFT);
   xkb_mod_mask_t shift = shift_index == XKB_MOD_INVALID ? 0 : (1u << shift_index);
   xkb_mod_mask_t level3 = FindModifierOfKeysym(keymap, XKB_KEY_ISO_Level3_Shift, group);
   xkb_mod_mask_t level5 = FindModifierOfKeysym(keymap, XKB_KEY_ISO_Level5_Shift, group);
+  const xkb_mod_mask_t combinations[kNumModifierCombinations] = { 0, shift, level3, shift | level3, level5, level3 | level5 };
 
-  // The same modifier combinations, in the same order, as the X11 backend.
-  const char *const names[] = { "value", "withShift", "withAltGr", "withShiftAltGr", "withLevel5", "withLevel3Level5" };
-  const xkb_mod_mask_t combinations[] = { 0, shift, level3, shift | level3, level5, level3 | level5 };
-  const size_t num_combinations = sizeof(combinations) / sizeof(combinations[0]);
-
-  std::vector<size_t> entries;
-  std::vector<std::string> values;
   for (size_t i = 0; i < count; i++) {
     // The keycodes of Chromium's xkb column are evdev codes + 8, as in xkbcommon.
     if (!map[i].code || map[i].native_keycode <= 0) {
       continue;
     }
     xkb_keycode_t keycode = static_cast<xkb_keycode_t>(map[i].native_keycode);
-    entries.push_back(i);
-    for (size_t j = 0; j < num_combinations; j++) {
+    layout->entries.push_back(i);
+    for (size_t j = 0; j < kNumModifierCombinations; j++) {
       xkb_state_update_mask(state, combinations[j], 0, 0, 0, 0, group);
-      values.push_back(KeysymToUtf8(xkb_state_key_get_one_sym(state, keycode)));
+      layout->values.push_back(KeysymToUtf8(xkb_state_key_get_one_sym(state, keycode)));
     }
   }
 
   xkb_state_unref(state);
-  xkb_keymap_unref(keymap);
-  xkb_context_unref(context);
+  return true;
+}
 
-  for (size_t e = 0; e < entries.size(); e++) {
+}  // namespace
+
+namespace vscode_keyboard {
+
+// An object like getKeyMap() returns, with the characters of `layout`.
+static napi_value CreateKeyMap(napi_env env, const KeycodeMapEntry *map, const LayoutValues &layout) {
+  napi_value result;
+  NAPI_CALL(env, napi_create_object(env, &result));
+  for (size_t e = 0; e < layout.entries.size(); e++) {
     napi_value entry;
     NAPI_CALL(env, napi_create_object(env, &entry));
-    for (size_t j = 0; j < num_combinations; j++) {
-      NAPI_CALL(env, napi_set_named_property_string_utf8(env, entry, names[j], values[e * num_combinations + j].c_str()));
+    for (size_t j = 0; j < kNumModifierCombinations; j++) {
+      NAPI_CALL(env, napi_set_named_property_string_utf8(env, entry, kModifierNames[j], layout.values[e * kNumModifierCombinations + j].c_str()));
     }
-    NAPI_CALL(env, napi_set_named_property(env, result, map[entries[e]].code, entry));
+    NAPI_CALL(env, napi_set_named_property(env, result, map[layout.entries[e]].code, entry));
   }
-
   return result;
 }
 
-napi_value GetCurrentKeyboardLayoutWayland(napi_env env, bool only, bool *handled) {
-  std::string keymap_text;
-  uint32_t group = 0;
-  bool connected = false;
-  *handled = ReadKeymapForGetter(only, &keymap_text, &group, &connected);
-  if (!*handled) {
-    return NULL;
-  }
-
-  napi_value result;
-  NAPI_CALL(env, napi_get_null(env, &result));
-  if (!connected) {
-    return result;
-  }
-
-  std::string layout;
-  std::string variant;
-  std::string symbols = GetSectionName(keymap_text, "xkb_symbols");
-  if (!IsEscapedSymbolsName(symbols)) {
-    ParseSymbols(symbols, &layout, &variant);
-  }
-  if (layout.empty()) {
-    // xkbcommon names the section `(unnamed)` or escapes its name.
-    GetLayoutsFromGroupNames(keymap_text, &layout, &variant);
-  }
+// An object like getCurrentKeyboardLayout() returns.
+static napi_value CreateKeyboardLayoutInfo(napi_env env, const std::string &layout, const std::string &variant, uint32_t group) {
   // wl_keyboard keycodes are evdev keycodes.
   const char *rules = "evdev";
 
+  napi_value result;
   NAPI_CALL(env, napi_create_object(env, &result));
   // The keymap does not say which model and options it was compiled from.
   NAPI_CALL(env, napi_set_named_property_string_utf8(env, result, "model", GetEnvOr("XKB_DEFAULT_MODEL", "pc105")));
@@ -1153,6 +1130,105 @@ napi_value GetCurrentKeyboardLayoutWayland(napi_env env, bool only, bool *handle
   NAPI_CALL(env, napi_set_named_property_string_utf8(env, result, "variant", variant.c_str()));
   NAPI_CALL(env, napi_set_named_property_string_utf8(env, result, "options", GetEnvOr("XKB_DEFAULT_OPTIONS", "")));
   NAPI_CALL(env, napi_set_named_property_string_utf8(env, result, "rules", rules));
+  return result;
+}
+
+napi_value GetKeyMapWayland(napi_env env, const KeycodeMapEntry *map, size_t count, bool only, bool *handled) {
+  std::string keymap_text;
+  uint32_t group = 0;
+  bool connected = false;
+  *handled = ReadKeymapForGetter(only, false, &keymap_text, &group, &connected);
+  if (!*handled) {
+    return NULL;
+  }
+
+  LayoutValues layout;
+  if (connected) {
+    struct xkb_context *context = NULL;
+    struct xkb_keymap *keymap = CompileKeymap(&context, keymap_text);
+    if (keymap) {
+      if (group >= xkb_keymap_num_layouts(keymap)) {
+        group = 0;
+      }
+      ReadLayoutValues(keymap, group, map, count, &layout);
+      xkb_keymap_unref(keymap);
+    }
+    if (context) {
+      xkb_context_unref(context);
+    }
+  }
+  return CreateKeyMap(env, map, layout);
+}
+
+napi_value GetCurrentKeyboardLayoutWayland(napi_env env, bool only, bool *handled) {
+  std::string keymap_text;
+  uint32_t group = 0;
+  bool connected = false;
+  *handled = ReadKeymapForGetter(only, false, &keymap_text, &group, &connected);
+  if (!*handled) {
+    return NULL;
+  }
+
+  if (!connected) {
+    return napi_fetch_null(env);
+  }
+
+  std::string layout;
+  std::string variant;
+  GetLayoutNames(keymap_text, &layout, &variant);
+  return CreateKeyboardLayoutInfo(env, layout, variant, group);
+}
+
+napi_value GetKeyboardLayoutsWayland(napi_env env, const KeycodeMapEntry *map, size_t count, bool only, bool *handled) {
+  std::string keymap_text;
+  uint32_t group = 0;
+  bool connected = false;
+  *handled = ReadKeymapForGetter(only, true, &keymap_text, &group, &connected);
+  if (!*handled) {
+    return NULL;
+  }
+
+  std::vector<LayoutValues> layouts;
+  if (connected) {
+    struct xkb_context *context = NULL;
+    struct xkb_keymap *keymap = CompileKeymap(&context, keymap_text);
+    if (keymap) {
+      xkb_layout_index_t num_layouts = xkb_keymap_num_layouts(keymap);
+      for (xkb_layout_index_t i = 0; i < num_layouts; i++) {
+        LayoutValues layout;
+        if (!ReadLayoutValues(keymap, i, map, count, &layout)) {
+          layouts.clear();
+          break;
+        }
+        layouts.push_back(std::move(layout));
+      }
+      xkb_keymap_unref(keymap);
+    }
+    if (context) {
+      xkb_context_unref(context);
+    }
+  }
+
+  std::string layout_names;
+  std::string variant_names;
+  if (!layouts.empty()) {
+    GetLayoutNames(keymap_text, &layout_names, &variant_names);
+  }
+
+  napi_value result;
+  NAPI_CALL(env, napi_create_array_with_length(env, layouts.size(), &result));
+  for (size_t i = 0; i < layouts.size(); i++) {
+    napi_value info = CreateKeyboardLayoutInfo(env, layout_names, variant_names, static_cast<uint32_t>(i));
+    napi_value mapping = CreateKeyMap(env, map, layouts[i]);
+    if (!info || !mapping) {
+      return NULL;
+    }
+    napi_value entry;
+    NAPI_CALL(env, napi_create_object(env, &entry));
+    NAPI_CALL(env, napi_set_named_property(env, entry, "info", info));
+    NAPI_CALL(env, napi_set_named_property(env, entry, "mapping", mapping));
+    NAPI_CALL(env, napi_set_element(env, result, static_cast<uint32_t>(i), entry));
+  }
   return result;
 }
 
