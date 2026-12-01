@@ -210,4 +210,10 @@ napi_value GetKeyboardBackendsImpl(napi_env env, napi_callback_info info) {
   return napi_fetch_undefined(env);
 }
 
+napi_value GetKeyboardLayoutsImpl(napi_env env, napi_callback_info info) {
+  napi_value result;
+  NAPI_CALL(env, napi_create_array(env, &result));
+  return result;
+}
+
 } // namespace vscode_keyboard

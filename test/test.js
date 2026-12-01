@@ -8,6 +8,8 @@ var index = require('../index');
 if (process.platform === 'linux') {
   console.log('getKeyboardBackends: ', index.getKeyboardBackends());
   console.log('-------------')
+  console.log('getKeyboardLayouts: ', index.getKeyboardLayouts().map(layout => ({ info: layout.info, KeyQ: layout.mapping.KeyQ })));
+  console.log('-------------')
 }
 console.log('getCurrentKeyboardLayout: ', index.getCurrentKeyboardLayout());
 console.log('-------------')

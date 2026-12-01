@@ -62,6 +62,15 @@ NativeBinding.prototype.getKeyboardBackends = function() {
     return undefined;
   }
 }
+NativeBinding.prototype.getKeyboardLayouts = function(backend) {
+  try {
+    this._init();
+    return this._keymapping.getKeyboardLayouts(backend);
+  } catch(err) {
+    console.error(err);
+    return [];
+  }
+}
 
 var binding = new NativeBinding();
 
@@ -79,4 +88,7 @@ exports.isISOKeyboard = function(callback) {
 };
 exports.getKeyboardBackends = function() {
   return binding.getKeyboardBackends();
+};
+exports.getKeyboardLayouts = function(backend) {
+  return binding.getKeyboardLayouts(backend);
 };

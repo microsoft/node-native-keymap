@@ -98,6 +98,11 @@ class KeyModifierMaskToXModifierMask {
     XFreeModifiermap(mod_map);
   }
 
+  // Reads the characters of another group than the active one.
+  void SetGroup(int group) {
+    effective_group_index_ = group;
+  }
+
   int XStateFromKeyMod(int keyMod) {
     int x_modifier = 0;
 
@@ -236,46 +241,17 @@ static bool IsWaylandBackendForced() {
 #undef DOM_CODE
 #undef DOM_CODE_DECLARATION
 
-napi_value GetKeyMapImpl(napi_env env, napi_callback_info info) {
-  RequestedBackend backend;
-  if (!GetRequestedBackend(env, info, &backend)) {
-    return NULL;
-  }
-
+// An object like getKeyMap() returns, with the characters the keys produce in
+// the group of `mask_provider`.
+static napi_value CreateXKeyMap(napi_env env, Display *display, KeyModifierMaskToXModifierMask *mask_provider) {
   napi_value result;
-
-#ifdef NATIVE_KEYMAP_WAYLAND
-  if (backend != RequestedBackend::X11) {
-    bool handled = false;
-    napi_value wayland_result = GetKeyMapWayland(env, usb_keycode_map, sizeof(usb_keycode_map) / sizeof(usb_keycode_map[0]), backend == RequestedBackend::Wayland, &handled);
-    if (handled) {
-      return wayland_result;
-    }
-  }
-#else
-  if (backend == RequestedBackend::Wayland || (backend == RequestedBackend::Default && IsWaylandBackendForced())) {
-    // Built without the Wayland backend, which the caller or
-    // NATIVE_KEYMAP_BACKEND asked for.
-    NAPI_CALL(env, napi_create_object(env, &result));
-    return result;
-  }
-#endif
-
   NAPI_CALL(env, napi_create_object(env, &result));
-
-  Display *display;
-  if (!(display = XOpenDisplay(""))) {
-    return result;
-  }
 
   XEvent event;
   memset(&event, 0, sizeof(XEvent));
   XKeyEvent* key_event = &event.xkey;
   key_event->display = display;
   key_event->type = KeyPress;
-
-  KeyModifierMaskToXModifierMask *mask_provider = &KeyModifierMaskToXModifierMask::GetInstance();
-  mask_provider->Initialize(display);
 
   size_t cnt = sizeof(usb_keycode_map) / sizeof(usb_keycode_map[0]);
 
@@ -332,6 +308,107 @@ napi_value GetKeyMapImpl(napi_env env, napi_callback_info info) {
     NAPI_CALL(env, napi_set_named_property(env, result, code, entry));
   }
 
+  return result;
+}
+
+// An object like getCurrentKeyboardLayout() returns, from the rules names of the X server.
+static napi_value CreateXKeyboardLayoutInfo(napi_env env, const XkbRF_VarDefsRec &vdr, const char *rules, int group) {
+  napi_value result;
+  NAPI_CALL(env, napi_create_object(env, &result));
+
+  NAPI_CALL(env, napi_set_named_property_string_utf8(env, result, "model", vdr.model ? vdr.model : ""));
+  NAPI_CALL(env, napi_set_named_property_int32(env, result, "group", group));
+  NAPI_CALL(env, napi_set_named_property_string_utf8(env, result, "layout", vdr.layout ? vdr.layout : ""));
+  NAPI_CALL(env, napi_set_named_property_string_utf8(env, result, "variant", vdr.variant ? vdr.variant : ""));
+  NAPI_CALL(env, napi_set_named_property_string_utf8(env, result, "options", vdr.options ? vdr.options : ""));
+  NAPI_CALL(env, napi_set_named_property_string_utf8(env, result, "rules", rules ? rules : ""));
+  return result;
+}
+
+// Frees what XkbRF_GetNamesProp allocated.
+static void FreeNamesProp(char *rules, XkbRF_VarDefsRec *vdr) {
+  free(rules);
+  free(vdr->model);
+  free(vdr->layout);
+  free(vdr->variant);
+  free(vdr->options);
+}
+
+// The number of groups (layouts) in the keymap of the X server. Its rules
+// names can list fewer: XWayland never updates them.
+static int CountXGroups(Display *display) {
+  XkbDescPtr desc = XkbAllocKeyboard();
+  if (!desc) {
+    return 0;
+  }
+  desc->device_spec = XkbUseCoreKbd;
+  int count = 0;
+  if (XkbGetControls(display, XkbAllControlsMask, desc) == Success && desc->ctrls) {
+    count = desc->ctrls->num_groups;
+  }
+  XkbFreeKeyboard(desc, 0, True);
+  return count;
+}
+
+// Every layout of the keymap of the X server, as getKeyboardLayouts() returns them.
+static napi_value CreateXKeyboardLayouts(napi_env env, Display *display, const XkbRF_VarDefsRec &vdr, const char *rules) {
+  napi_value result;
+  NAPI_CALL(env, napi_create_array(env, &result));
+
+  KeyModifierMaskToXModifierMask *mask_provider = &KeyModifierMaskToXModifierMask::GetInstance();
+  mask_provider->Initialize(display);
+  int count = CountXGroups(display);
+  for (int group = 0; group < count; group++) {
+    mask_provider->SetGroup(group);
+    napi_value info = CreateXKeyboardLayoutInfo(env, vdr, rules, group);
+    napi_value mapping = CreateXKeyMap(env, display, mask_provider);
+    if (!info || !mapping) {
+      return NULL;
+    }
+    napi_value entry;
+    NAPI_CALL(env, napi_create_object(env, &entry));
+    NAPI_CALL(env, napi_set_named_property(env, entry, "info", info));
+    NAPI_CALL(env, napi_set_named_property(env, entry, "mapping", mapping));
+    NAPI_CALL(env, napi_set_element(env, result, group, entry));
+  }
+  return result;
+}
+
+napi_value GetKeyMapImpl(napi_env env, napi_callback_info info) {
+  RequestedBackend backend;
+  if (!GetRequestedBackend(env, info, &backend)) {
+    return NULL;
+  }
+
+  napi_value result;
+
+#ifdef NATIVE_KEYMAP_WAYLAND
+  if (backend != RequestedBackend::X11) {
+    bool handled = false;
+    napi_value wayland_result = GetKeyMapWayland(env, usb_keycode_map, sizeof(usb_keycode_map) / sizeof(usb_keycode_map[0]), backend == RequestedBackend::Wayland, &handled);
+    if (handled) {
+      return wayland_result;
+    }
+  }
+#else
+  if (backend == RequestedBackend::Wayland || (backend == RequestedBackend::Default && IsWaylandBackendForced())) {
+    // Built without the Wayland backend, which the caller or
+    // NATIVE_KEYMAP_BACKEND asked for.
+    NAPI_CALL(env, napi_create_object(env, &result));
+    return result;
+  }
+#endif
+
+  Display *display;
+  if (!(display = XOpenDisplay(""))) {
+    NAPI_CALL(env, napi_create_object(env, &result));
+    return result;
+  }
+
+  KeyModifierMaskToXModifierMask *mask_provider = &KeyModifierMaskToXModifierMask::GetInstance();
+  mask_provider->Initialize(display);
+  result = CreateXKeyMap(env, display, mask_provider);
+
   XFlush(display);
   XCloseDisplay(display);
 
@@ -379,14 +456,52 @@ napi_value GetCurrentKeyboardLayoutImpl(napi_env env, napi_callback_info info) {
   char *tmp = NULL;
   int res = XkbRF_GetNamesProp(display, &tmp, &vdr);
   if (res) {
-    NAPI_CALL(env, napi_create_object(env, &result));
+    result = CreateXKeyboardLayoutInfo(env, vdr, tmp, effective_group_index);
+    FreeNamesProp(tmp, &vdr);
+  }
 
-    NAPI_CALL(env, napi_set_named_property_string_utf8(env, result, "model", vdr.model ? vdr.model : ""));
-    NAPI_CALL(env, napi_set_named_property_int32(env, result, "group", effective_group_index));
-    NAPI_CALL(env, napi_set_named_property_string_utf8(env, result, "layout", vdr.layout ? vdr.layout : ""));
-    NAPI_CALL(env, napi_set_named_property_string_utf8(env, result, "variant", vdr.variant ? vdr.variant : ""));
-    NAPI_CALL(env, napi_set_named_property_string_utf8(env, result, "options", vdr.options ? vdr.options : ""));
-    NAPI_CALL(env, napi_set_named_property_string_utf8(env, result, "rules", tmp ? tmp : ""));
+  XFlush(display);
+  XCloseDisplay(display);
+  return result;
+}
+
+napi_value GetKeyboardLayoutsImpl(napi_env env, napi_callback_info info) {
+  RequestedBackend backend;
+  if (!GetRequestedBackend(env, info, &backend)) {
+    return NULL;
+  }
+
+  napi_value result;
+
+#ifdef NATIVE_KEYMAP_WAYLAND
+  if (backend != RequestedBackend::X11) {
+    bool handled = false;
+    napi_value wayland_result = GetKeyboardLayoutsWayland(env, usb_keycode_map, sizeof(usb_keycode_map) / sizeof(usb_keycode_map[0]), backend == RequestedBackend::Wayland, &handled);
+    if (handled) {
+      return wayland_result;
+    }
+  }
+#else
+  if (backend == RequestedBackend::Wayland || (backend == RequestedBackend::Default && IsWaylandBackendForced())) {
+    // Built without the Wayland backend, which the caller or
+    // NATIVE_KEYMAP_BACKEND asked for.
+    NAPI_CALL(env, napi_create_array(env, &result));
+    return result;
+  }
+#endif
+
+  NAPI_CALL(env, napi_create_array(env, &result));
+
+  Display *display;
+  if (!(display = XOpenDisplay(""))) {
+    return result;
+  }
+
+  XkbRF_VarDefsRec vdr;
+  char *rules = NULL;
+  if (XkbRF_GetNamesProp(display, &rules, &vdr)) {
+    result = CreateXKeyboardLayouts(env, display, vdr, rules);
+    FreeNamesProp(rules, &vdr);
   }
 
   XFlush(display);

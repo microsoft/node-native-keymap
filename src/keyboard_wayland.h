@@ -40,6 +40,10 @@ napi_value GetKeyMapWayland(napi_env env, const KeycodeMapEntry *map, size_t cou
 
 napi_value GetCurrentKeyboardLayoutWayland(napi_env env, bool only, bool *handled);
 
+// Every layout of the compositor's keymap, read from the compositor also when
+// the keymap has several layouts: the caller doesn't need the active one.
+napi_value GetKeyboardLayoutsWayland(napi_env env, const KeycodeMapEntry *map, size_t count, bool only, bool *handled);
+
 // Whether the compositor provides a keymap, which is when the getters return
 // one with `only`, and whether the default backend reads it.
 void GetWaylandStatus(bool *available, bool *is_default);

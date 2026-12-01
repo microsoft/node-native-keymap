@@ -90,6 +90,18 @@ if (backends && backends.x11 && backends.wayland) {
 
 `onDidChangeKeyboardLayout` follows the backends the default reads: with `NATIVE_KEYMAP_BACKEND=x11`, or without `WAYLAND_DISPLAY`, it doesn't listen to the compositor, and with `NATIVE_KEYMAP_BACKEND=wayland` it doesn't listen to the X server.
 
+### Reading every layout
+`getKeyboardLayouts()` returns every layout (XKB group) of the keymap in group order, each with an `info` like `getCurrentKeyboardLayout()` returns, whose `group` is the layout's index, and a `mapping` like `getKeyMap()` returns. It doesn't say which layout is active: an application whose window has keyboard focus can tell from its key events, for example by finding the layout in which the pressed key produces the character the event reports. That's how it can know the active layout on Wayland, where the module can't. So unlike the other getters, the default backend reads a keymap with several layouts from the compositor too. It takes the same optional backend, and returns `[]` on Windows and macOS and when the backend can't be read. With the X server, the layouts' names come from its rules names, which XWayland doesn't update, so they can list fewer layouts than the keymap has.
+
+```js
+const keymap = require('native-keymap');
+
+// e.g. us,ru: KeyQ produces 'q' in group 0 and 'й' in group 1
+for (const { info, mapping } of keymap.getKeyboardLayouts()) {
+  console.log(info.group, info.layout.split(',')[info.group], mapping.KeyQ.value);
+}
+```
+
 ## Known issues
  * only tested from the Electron Main process
  * on Linux with libX11 1.7 or later, the X11 listener installs a process-wide Xlib IO error handler (`XSetIOErrorHandler`) so that losing the X server doesn't exit the process. It passes displays it doesn't own to the handler installed before it. If other code replaces it later, losing the X server exits the process, as without this module.
